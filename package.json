@@ -1,0 +1,19 @@
+{
+  "name": "bo-scanner",
+  "version": "2.2.0",
+  "description": "BO Scanner / Pullout / Order Slip for CMH Trading — standalone app with own database",
+  "scripts": {
+    "dev": "concurrently \"npm run server\" \"npm run client\"",
+    "server": "node --watch server/index.js",
+    "client": "cd client && npx vite --host --port 5174",
+    "install-all": "npm install && cd client && npm install"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.0.0",
+    "cors": "^2.8.6",
+    "express": "^4.22.1"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}

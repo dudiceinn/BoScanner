@@ -1,0 +1,32 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//d//**)",
+      "Bash(cp:*)",
+      "Bash(cp D:/BOScanner/server/db.js \"//posmaster/C/BOScanner/server/\")",
+      "Bash(cp D:/BOScanner/server/index.js \"//posmaster/C/BOScanner/server/\")",
+      "Bash(cp D:/BOScanner/package.json \"//posmaster/C/BOScanner/package.json\")",
+      "Bash(cp D:/BOScanner/start.bat \"//posmaster/C/BOScanner/start.bat\")",
+      "Bash(cp -r D:/BOScanner/client/src/* \"//posmaster/C/BOScanner/client/src/\")",
+      "Bash(cp -r D:/BOScanner/client/dist/* \"//posmaster/C/BOScanner/client/dist/\")",
+      "WebFetch(domain:posmaster)",
+      "Bash(ping:*)",
+      "Bash(cp /d/BOScanner/server/db.js //posmaster/C/BOScanner/server/db.js)",
+      "Bash(cp /d/BOScanner/server/index.js //posmaster/C/BOScanner/server/index.js)",
+      "Bash(cp -r /d/BOScanner/client/dist/* //posmaster/C/BOScanner/client/dist/)",
+      "Bash(cp -r /d/BOScanner/client/src/* //posmaster/C/BOScanner/client/src/)",
+      "Bash(cp /d/BOScanner/package.json //posmaster/C/BOScanner/package.json)",
+      "Bash(sqlite3:*)",
+      "Read(///posmaster/C/BOScanner/client/dist/**)",
+      "Bash(rm index-1cd3be2c.js index-3966587f.js index-5012d281.js index-53269f63.js index-5af68808.js index-d4bb8a57.js index-e39cca66.js index-feb54465.js)",
+      "Bash(del \"D:\\\\BOScanner\\\\.git\\\\index.lock\")",
+      "Bash(wmic process:*)",
+      "Bash(taskkill /F /PID 18688 /T)",
+      "Bash(taskkill /F /PID 11904 /T)",
+      "Bash(taskkill /F /PID 7448 /T)",
+      "Bash(taskkill /F /PID 19140 /T)",
+      "Bash(cmd //c \"del /f D:\\\\\\\\BOScanner\\\\\\\\.git\\\\\\\\index.lock\")",
+      "Bash(taskkill /F /IM git.exe)"
+    ]
+  }
+}
