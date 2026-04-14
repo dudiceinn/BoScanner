@@ -39,6 +39,7 @@ export default function App() {
   const [companyMap, setCompanyMap] = useState([])
   const [dbfSuppliers, setDbfSuppliers] = useState([])
   const [customSuppliers, setCustomSuppliers] = useState([])
+  const [mapFilter, setMapFilter] = useState('unmapped') // all, mapped, unmapped, deactivated
   const inputRef = useRef(null)
   const supplierRef = useRef(null)
 
@@ -439,6 +440,31 @@ export default function App() {
             <button onClick={() => nav('main')} style={btnStyle(C.textDim, false)}>Back</button>
           </div>
           <p style={{ fontSize: '0.85em', color: C.textMuted, marginBottom: 14 }}>Map supplier codes from the POS product database to ChequeMate companies.</p>
+
+          {/* Filter tabs */}
+          <div style={{ display: 'flex', gap: 6, marginBottom: 14, flexWrap: 'wrap' }}>
+            {[
+              { key: 'all', label: 'All' },
+              { key: 'mapped', label: 'Mapped' },
+              { key: 'unmapped', label: 'Unmapped' },
+              { key: 'deactivated', label: 'Deactivated' },
+            ].map(f => {
+              const mapForSup = sup => companyMap.find(m => m.dbf_sup_code === sup.sup_code)
+              const counts = {
+                all: dbfSuppliers.filter(s => { const m = mapForSup(s); return !m || m.active !== 0; }).length,
+                mapped: dbfSuppliers.filter(s => { const m = mapForSup(s); return m?.company_id && m.active !== 0; }).length,
+                unmapped: dbfSuppliers.filter(s => { const m = mapForSup(s); return (!m || !m.company_id) && (!m || m.active !== 0); }).length,
+                deactivated: dbfSuppliers.filter(s => { const m = mapForSup(s); return m?.active === 0; }).length,
+              }
+              return (
+                <button key={f.key} onClick={() => setMapFilter(f.key)}
+                  style={{ ...btnStyle(f.key === 'deactivated' ? C.red : C.accent, mapFilter === f.key), padding: '6px 14px', fontSize: '0.8rem' }}>
+                  {f.label} ({counts[f.key]})
+                </button>
+              )
+            })}
+          </div>
+
           {dbfSuppliers.length === 0 && <div style={{ textAlign: 'center', padding: 30, color: C.textMuted }}>Loading suppliers...</div>}
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.86rem' }}>
             <thead>
@@ -446,22 +472,47 @@ export default function App() {
                 <th style={{ textAlign: 'left', padding: 8, color: C.textMuted, fontSize: '0.72rem', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase' }}>Code</th>
                 <th style={{ textAlign: 'left', padding: 8, color: C.textMuted, fontSize: '0.72rem', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase' }}>Supplier Name</th>
                 <th style={{ textAlign: 'left', padding: 8, color: C.textMuted, fontSize: '0.72rem', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase' }}>Mapped To</th>
+                <th style={{ textAlign: 'center', padding: 8, color: C.textMuted, fontSize: '0.72rem', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase' }}></th>
               </tr>
             </thead>
             <tbody>
-              {dbfSuppliers.map(sup => {
+              {dbfSuppliers.filter(sup => {
+                const m = companyMap.find(x => x.dbf_sup_code === sup.sup_code)
+                if (mapFilter === 'mapped') return m?.company_id && m.active !== 0
+                if (mapFilter === 'unmapped') return (!m || !m.company_id) && (!m || m.active !== 0)
+                if (mapFilter === 'deactivated') return m?.active === 0
+                return !m || m.active !== 0 // 'all' hides deactivated
+              }).map(sup => {
                 const existing = companyMap.find(m => m.dbf_sup_code === sup.sup_code)
+                const isDeactivated = existing?.active === 0
                 return (
-                  <tr key={sup.sup_code} style={{ borderBottom: `1px solid ${C.border}` }}>
+                  <tr key={sup.sup_code} style={{ borderBottom: `1px solid ${C.border}`, opacity: isDeactivated ? 0.5 : 1 }}>
                     <td style={{ padding: 8, fontWeight: 700, fontFamily: font, color: C.accent }}>{sup.sup_code}</td>
                     <td style={{ padding: 8, color: C.text }}>{sup.sup_desc}</td>
                     <td style={{ padding: 8 }}>
-                      <select value={existing?.company_id || ''}
-                        onChange={e => saveMapping(sup.sup_code, e.target.value ? parseInt(e.target.value) : null)}
-                        style={{ padding: '6px 10px', fontSize: '0.88rem', borderRadius: 6, border: `1px solid ${C.border}`, background: C.surfaceAlt, color: C.text, fontFamily: fontUI }}>
-                        <option value="">— Not mapped —</option>
-                        {companies.map(c => <option key={c.id} value={c.id}>{c.code}</option>)}
-                      </select>
+                      {!isDeactivated ? (
+                        <select value={existing?.company_id || ''}
+                          onChange={e => saveMapping(sup.sup_code, e.target.value ? parseInt(e.target.value) : null)}
+                          style={{ padding: '6px 10px', fontSize: '0.88rem', borderRadius: 6, border: `1px solid ${C.border}`, background: C.surfaceAlt, color: C.text, fontFamily: fontUI }}>
+                          <option value="">— Not mapped —</option>
+                          {companies.map(c => <option key={c.id} value={c.id}>{c.code}</option>)}
+                        </select>
+                      ) : (
+                        <span style={{ color: C.textMuted, fontSize: '0.85em' }}>{existing?.company_code || '— Not mapped —'}</span>
+                      )}
+                    </td>
+                    <td style={{ padding: 8, textAlign: 'center' }}>
+                      <button onClick={async () => {
+                        try {
+                          // Ensure supplier exists in map first
+                          if (!existing) await saveMapping(sup.sup_code, null)
+                          await axios.put(`/api/company-map/${sup.sup_code}/toggle`)
+                          const { data } = await axios.get('/api/company-map')
+                          setCompanyMap(data)
+                        } catch {}
+                      }} style={{ ...btnStyle(isDeactivated ? C.green : C.red, false), padding: '4px 10px', fontSize: '0.72rem' }}>
+                        {isDeactivated ? 'Activate' : 'Deactivate'}
+                      </button>
                     </td>
                   </tr>
                 )
@@ -632,7 +683,7 @@ export default function App() {
       )}
 
       {/* ── Version ────────────────────────────────────────────────── */}
-      <div style={{ textAlign: 'center', padding: '20px 0 8px', fontSize: '0.7rem', color: C.textMuted, letterSpacing: '0.08em', fontFamily: fontUI }}>v2.2.0</div>
+      <div style={{ textAlign: 'center', padding: '20px 0 8px', fontSize: '0.7rem', color: C.textMuted, letterSpacing: '0.08em', fontFamily: fontUI }}>v2.4.0</div>
     </div>
   )
 }

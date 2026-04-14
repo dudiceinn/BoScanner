@@ -179,6 +179,19 @@ app.post('/api/company-map', (req, res) => {
   }
 })
 
+// ── PUT /api/company-map/:code/toggle — Activate/deactivate supplier ───
+app.put('/api/company-map/:code/toggle', (req, res) => {
+  try {
+    const row = db.prepare('SELECT * FROM bo_company_map WHERE dbf_sup_code = ?').get(req.params.code)
+    if (!row) return res.status(404).json({ error: 'Supplier not found' })
+    const newActive = row.active ? 0 : 1
+    db.prepare('UPDATE bo_company_map SET active = ? WHERE dbf_sup_code = ?').run(newActive, req.params.code)
+    res.json({ success: true, active: newActive })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
 // ── GET /api/suppliers-dbf ──────────────────────────────────────────────
 app.get('/api/suppliers-dbf', (req, res) => {
   try {
