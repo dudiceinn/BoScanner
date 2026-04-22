@@ -26,7 +26,30 @@
       "Bash(taskkill /F /PID 7448 /T)",
       "Bash(taskkill /F /PID 19140 /T)",
       "Bash(cmd //c \"del /f D:\\\\\\\\BOScanner\\\\\\\\.git\\\\\\\\index.lock\")",
-      "Bash(taskkill /F /IM git.exe)"
+      "Bash(taskkill /F /IM git.exe)",
+      "Bash(robocopy D:\\\\\\\\BOScanner:*)",
+      "Bash(cmd:*)",
+      "Bash(net use:*)",
+      "Bash(python:*)",
+      "Bash(pip install:*)",
+      "Bash(xargs ls:*)",
+      "Bash(grep -E \"\\\\.\\(js|ts\\)$\")",
+      "Bash(xargs grep:*)",
+      "PowerShell(D:\\\\BOScanner\\\\deploy.ps1)",
+      "PowerShell(powershell -ExecutionPolicy Bypass -File D:\\\\BOScanner\\\\deploy.ps1)",
+      "PowerShell(Test-Connection *)",
+      "PowerShell(Test-NetConnection *)",
+      "PowerShell(Resolve-DnsName *)",
+      "PowerShell(Find-NetRoute *)",
+      "PowerShell(Get-NetIPInterface *)",
+      "PowerShell(New-NetIPAddress *)",
+      "PowerShell(try { $r = Invoke-WebRequest -Uri 'http://192.168.100.211:3002/api/companies' -UseBasicParsing -TimeoutSec 5; Write-Output \"HTTP OK - Status $\\($r.StatusCode\\), Length $\\($r.RawContentLength\\)\" } catch { Write-Output \"HTTP FAILED: $\\($_.Exception.Message\\)\" })",
+      "PowerShell($status = Invoke-RestMethod -Uri 'http://192.168.100.211:3002/api/bo-mdb/status' -TimeoutSec 5; $status | Format-List; Write-Output \"\"; Write-Output \"=== Direct lookup test ===\"; try { $r = Invoke-RestMethod -Uri 'http://192.168.100.211:3002/api/receipts/lookup-product?q=XCO450&sup_code=00043' -TimeoutSec 5; Write-Output \"FOUND: $\\($r[0].prod_desc\\) \\(case_qty=$\\($r[0].supplier_case_qty\\)\\)\" } catch { Write-Output \"NOT FOUND: $\\($_.Exception.Message\\)\" })",
+      "PowerShell($companies = Invoke-RestMethod -Uri 'http://192.168.100.211:3002/api/bo-mdb/companies' -TimeoutSec 10; Write-Output \"Bo.mdb has $\\($companies.Count\\) unique companies\"; $companies | Select-Object -First 10 bo_company, count, sup_code | Format-Table -AutoSize)",
+      "PowerShell(try { $companies = Invoke-RestMethod -Uri 'http://192.168.100.211:3002/api/bo-mdb/companies' -TimeoutSec 10; Write-Output \"OK - $\\($companies.Count\\) companies found in bo.mdb\" } catch { Write-Output \"FAIL - $\\($_.ErrorDetails.Message\\)\" })",
+      "PowerShell($size = \\(Get-ChildItem 'D:\\\\BOScanner\\\\node_modules' -Recurse -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum\\).Sum; Write-Output \"node_modules total: $\\([math]::Round\\($size/1MB,1\\)\\) MB\")",
+      "PowerShell($status = Invoke-RestMethod -Uri 'http://192.168.100.211:3002/api/bo-mdb/status' -TimeoutSec 5; Write-Output \"=== Status ===\"; $status | Format-List; Write-Output \"\"; try { $r = Invoke-RestMethod -Uri 'http://192.168.100.211:3002/api/receipts/lookup-product?q=XCO450&sup_code=00043' -TimeoutSec 5; Write-Output \"=== XCO450 lookup ===\"; Write-Output \"FOUND: $\\($r[0].prod_desc\\) | barcode=$\\($r[0].prod_code\\) | case_qty=$\\($r[0].supplier_case_qty\\)\" } catch { Write-Output \"=== XCO450 lookup ===\"; Write-Output \"NOT FOUND: $\\($_.ErrorDetails.Message\\)\" })",
+      "PowerShell(Write-Output \"=== Product sync status ===\"; Invoke-RestMethod -Uri 'http://192.168.100.211:3002/api/products/sync-status' -TimeoutSec 5 | Format-List; Write-Output \"\"; Write-Output \"=== Aliases set ===\"; $companies = Invoke-RestMethod -Uri 'http://192.168.100.211:3002/api/bo-mdb/companies' -TimeoutSec 10; $companies | Where-Object { $_.sup_code } | Format-Table bo_company, count, sup_code -AutoSize)"
     ]
   }
 }

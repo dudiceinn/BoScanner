@@ -1,2 +1,11 @@
 node_modules/
 *.db
+*.db-journal
+*.db-shm
+*.db-wal
+
+# DBF data files (large; live in POSMaster, not source control)
+dbffolder/
+
+# Local scratch / notes
+updating instructions.md

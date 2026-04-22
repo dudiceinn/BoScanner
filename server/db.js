@@ -338,4 +338,150 @@ try { db.exec(`CREATE TABLE IF NOT EXISTS price_corrections (
   created_at      TEXT DEFAULT (datetime('now','localtime'))
 )`); } catch {}
 
+// ── Receipt Encoding + Inventory ────────────────────────────────────────
+// One-time migration v2.6 → v2.7: Receiver re-keyed from company_id to sup_code
+try {
+  const oldProfileSchema = db.prepare("SELECT 1 FROM pragma_table_info('supplier_receipt_profiles') WHERE name='company_id'").get()
+  if (oldProfileSchema) {
+    db.exec(`DROP TABLE IF EXISTS receipt_items`)
+    db.exec(`DROP TABLE IF EXISTS receipts`)
+    db.exec(`DROP TABLE IF EXISTS supplier_receipt_profiles`)
+  }
+} catch {}
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS products (
+  prod_code         TEXT PRIMARY KEY,
+  item_code         TEXT,
+  prod_desc         TEXT,
+  sup_code          TEXT,
+  unit_cost         REAL,
+  sell_price        REAL,
+  uom_base          TEXT,
+  uom_pack          TEXT,
+  pack_qty          REAL,
+  taxable           INTEGER,
+  vat_rate          REAL,
+  min_stock         REAL DEFAULT 0,
+  max_stock         REAL DEFAULT 0,
+  case_qty_override REAL,
+  local_on_hand     REAL DEFAULT 0,
+  last_synced_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_products_item_code ON products(item_code);
+CREATE INDEX IF NOT EXISTS idx_products_sup_code  ON products(sup_code);
+CREATE INDEX IF NOT EXISTS idx_products_desc      ON products(prod_desc);
+
+CREATE TABLE IF NOT EXISTS pos_suppliers (
+  sup_code        TEXT PRIMARY KEY,
+  sup_desc        TEXT,
+  last_synced_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pos_suppliers_desc ON pos_suppliers(sup_desc);
+
+CREATE TABLE IF NOT EXISTS supplier_receipt_profiles (
+  sup_code              TEXT PRIMARY KEY,
+  vat_mode              TEXT    DEFAULT 'exclusive',
+  vat_rate              REAL    DEFAULT 12,
+  default_discount_pct  REAL    DEFAULT 0,
+  has_header_discount   INTEGER DEFAULT 0,
+  default_unit_mode     TEXT    DEFAULT 'pcs',
+  item_lookup_priority  TEXT    DEFAULT 'barcode,item_code,name',
+  updated_at            TEXT
+);
+
+CREATE TABLE IF NOT EXISTS receipts (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  sup_code          TEXT,
+  sup_desc          TEXT,
+  receipt_no        TEXT,
+  receipt_date      TEXT,
+  vat_mode          TEXT,
+  vat_rate          REAL,
+  discount_pct      REAL DEFAULT 0,
+  subtotal          REAL DEFAULT 0,
+  discount_amt      REAL DEFAULT 0,
+  net               REAL DEFAULT 0,
+  vat_amt           REAL DEFAULT 0,
+  computed_total    REAL DEFAULT 0,
+  typed_total       REAL,
+  variance          REAL DEFAULT 0,
+  status            TEXT DEFAULT 'draft',
+  posted_at         TEXT,
+  voided_at         TEXT,
+  created_at        TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_receipts_sup_code ON receipts(sup_code);
+
+CREATE TABLE IF NOT EXISTS receipt_items (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  receipt_id    INTEGER NOT NULL,
+  barcode       TEXT NOT NULL,
+  item_code     TEXT,
+  prod_desc     TEXT,
+  input_qty     REAL,
+  input_unit    TEXT,
+  case_qty      REAL,
+  qty_pcs       REAL,
+  unit_price    REAL,
+  unit_cost_net REAL,
+  line_total    REAL,
+  FOREIGN KEY (receipt_id) REFERENCES receipts(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  barcode     TEXT NOT NULL,
+  qty         REAL NOT NULL,
+  unit_cost   REAL,
+  source      TEXT NOT NULL,
+  source_ref  TEXT,
+  created_at  TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_stock_movements_barcode ON stock_movements(barcode);
+CREATE INDEX IF NOT EXISTS idx_stock_movements_source  ON stock_movements(source, source_ref);
+
+CREATE TABLE IF NOT EXISTS supplier_product_codes (
+  sup_code     TEXT NOT NULL,
+  receipt_code TEXT NOT NULL,
+  barcode      TEXT NOT NULL,
+  case_qty     REAL,
+  source       TEXT DEFAULT 'manual',
+  updated_at   TEXT DEFAULT (datetime('now','localtime')),
+  PRIMARY KEY (sup_code, receipt_code)
+);
+CREATE INDEX IF NOT EXISTS idx_spc_barcode ON supplier_product_codes(barcode);
+
+CREATE TABLE IF NOT EXISTS bo_company_alias (
+  bo_company  TEXT PRIMARY KEY,
+  sup_code    TEXT,
+  created_at  TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS cost_mismatches (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  receipt_id            INTEGER,
+  receipt_no            TEXT,
+  barcode               TEXT,
+  prod_desc             TEXT,
+  sup_code              TEXT,
+  sup_desc              TEXT,
+  pos_unit_cost         REAL,
+  receipt_unit_price    REAL,
+  receipt_input_unit    TEXT,
+  receipt_case_qty      REAL,
+  receipt_unit_cost_net REAL,
+  variance              REAL,
+  status                TEXT DEFAULT 'pending',
+  created_at            TEXT DEFAULT (datetime('now','localtime')),
+  resolved_at           TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cost_mismatches_status ON cost_mismatches(status);
+CREATE INDEX IF NOT EXISTS idx_cost_mismatches_barcode ON cost_mismatches(barcode);
+`)
+
+// Migrations for products table (idempotent ALTERs)
+try { db.exec("ALTER TABLE products ADD COLUMN min_stock REAL DEFAULT 0") } catch {}
+try { db.exec("ALTER TABLE products ADD COLUMN max_stock REAL DEFAULT 0") } catch {}
+
 module.exports = db

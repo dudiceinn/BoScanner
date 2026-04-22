@@ -2,7 +2,13 @@ const express = require('express')
 const cors = require('cors')
 const db = require('./db')
 const path = require('path')
+const os = require('os')
 const { readDbf } = require('./utils/dbf-reader')
+
+// DBF + bo.mdb live on POSMaster. When running ON POSMaster itself, use local C:\ for speed.
+const IS_POSMASTER = os.hostname().toLowerCase().includes('posmaster')
+const DEFAULT_DBF_DIR  = IS_POSMASTER ? 'C:\\ALTPOS\\DATA\\'  : '\\\\posmaster\\c\\ALTPOS\\DATA\\'
+const DEFAULT_BO_MDB   = IS_POSMASTER ? 'C:\\DudicePOS\\Bo.mdb' : '\\\\posmaster\\c\\DudicePOS\\Bo.mdb'
 
 const app = express()
 const PORT = 3002
@@ -20,8 +26,7 @@ function getProductDbfPath() {
     const row = db.prepare("SELECT value FROM settings WHERE key = 'product_dbf_path'").get()
     if (row) return row.value
   } catch {}
-  // Default: local ALTPOS path (POS terminal running this app)
-  return 'C:\\ALTPOS\\DATA\\product.dbf'
+  return DEFAULT_DBF_DIR + 'product.dbf'
 }
 
 function getSupplierDbfPath() {
@@ -257,13 +262,32 @@ app.post('/api/batch', (req, res) => {
   }
 })
 
-// ── GET /api/pending?company_id=X or ?sup_codes=00018,00023 ─────────────
+// ── GET /api/pending?company_id=X or ?sup_codes=00018,00023 or ?name=BATZAM ─
 app.get('/api/pending', (req, res) => {
   try {
-    const { company_id, sup_codes } = req.query
+    const { company_id, sup_codes, name } = req.query
     let batches, items = []
 
-    if (sup_codes) {
+    if (name) {
+      // Fallback: name-match against selected_sup_desc (case-insensitive LIKE)
+      const kw = String(name).trim()
+      if (!kw) return res.json({ batches: [], totals_by_company: {}, grand_total: 0, batch_ids: [] })
+      batches = db.prepare(
+        `SELECT b.*, c.code as company_code
+         FROM bo_batches b LEFT JOIN companies c ON c.id = b.selected_company_id
+         WHERE b.status = 'pending' AND UPPER(b.selected_sup_desc) LIKE UPPER(?)
+         ORDER BY b.created_at`
+      ).all(`%${kw}%`)
+      const batchIds = batches.map(b => b.id)
+      if (batchIds.length > 0) {
+        const bp = batchIds.map(() => '?').join(',')
+        items = db.prepare(
+          `SELECT bi.*, c.code as company_code
+           FROM bo_batch_items bi LEFT JOIN companies c ON c.id = bi.mapped_company_id
+           WHERE bi.batch_id IN (${bp})`
+        ).all(...batchIds)
+      }
+    } else if (sup_codes) {
       // Filter by specific DBF supplier codes (from ChequeMate's supplier mapping)
       const codes = sup_codes.split(',').map(c => c.trim()).filter(Boolean)
       if (codes.length === 0) return res.json({ batches: [], totals_by_company: {}, grand_total: 0, batch_ids: [] })
@@ -296,11 +320,15 @@ app.get('/api/pending', (req, res) => {
       const isMother = company && company.is_mother
 
       if (isMother) {
+        // REBISCO family: mother + subcompanies JBC(2), SPI(3), MULTIRICH(4), SUNCREST(5)
+        const familyIds = [companyId, 2, 3, 4, 5]
+        const ph = familyIds.map(() => '?').join(',')
         batches = db.prepare(
           `SELECT b.*, c.code as company_code
            FROM bo_batches b LEFT JOIN companies c ON c.id = b.selected_company_id
-           WHERE b.status = 'pending' ORDER BY b.created_at`
-        ).all()
+           WHERE b.status = 'pending' AND b.selected_company_id IN (${ph})
+           ORDER BY b.created_at`
+        ).all(...familyIds)
       } else {
         batches = db.prepare(
           `SELECT b.*, c.code as company_code
@@ -619,6 +647,47 @@ app.get('/api/print/wrong-prices', (req, res) => {
   }
 })
 
+// ── POST /api/print/price-tags — Generate price tag print HTML ─────────
+app.post('/api/print/price-tags', (req, res) => {
+  try {
+    const { items } = req.body
+    if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: 'No items to print' })
+
+    const fmt = n => parseFloat(n || 0).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+    const tags = items.map(item => {
+      const rows = []
+      for (let i = 0; i < (item.qty || 1); i++) {
+        rows.push(`
+      <div class="tag">
+        <div class="price">${fmt(item.sell_price)}</div>
+        <div class="desc">${(item.prod_desc || '—').toUpperCase()}</div>
+      </div>`)
+      }
+      return rows.join('')
+    }).join('')
+
+    const html = `<!DOCTYPE html>
+<html><head><meta charset="UTF-8">
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{width:58mm;font-family:Arial,'Helvetica Neue',Helvetica,sans-serif;margin:0;color:#000;line-height:1.1}
+  .tag{padding:2mm 1mm;border-bottom:1px dashed #000;page-break-inside:avoid}
+  .price{font-size:28pt;font-weight:900;text-align:center;margin-bottom:1mm;letter-spacing:0.5px}
+  .desc{font-size:11pt;font-weight:700;text-align:center;line-height:1.25;word-wrap:break-word}
+  @media print{@page{size:80mm auto;margin:0}}
+</style></head>
+<body>
+  ${tags}
+  <script>window.onload=function(){window.print()}</script>
+</body></html>`
+
+    res.json({ html })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
 // ── POST /api/wrong-prices/clear/:id — Resolve price correction ─────────
 app.post('/api/wrong-prices/clear/:id', (req, res) => {
   try {
@@ -723,6 +792,8 @@ app.delete('/api/custom-suppliers/:id', (req, res) => {
 app.post('/api/clear-cache', (req, res) => {
   productCache = null
   productCacheTime = 0
+  supplierCache = null
+  supplierCacheTime = 0
   res.json({ success: true })
 })
 
@@ -747,6 +818,739 @@ app.post('/api/settings', (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
+})
+
+// ════════════════════════════════════════════════════════════════════════
+// ── RECEIPT ENCODING + INVENTORY ────────────────────────────────────────
+// ════════════════════════════════════════════════════════════════════════
+
+const round2 = n => Math.round((parseFloat(n) || 0) * 100) / 100
+
+// ── POST /api/products/sync — Mirror Product.DBF + Supplier.DBF locally ─
+app.post('/api/products/sync', (req, res) => {
+  try {
+    const now = new Date().toISOString()
+
+    // Products
+    const productPath = getProductDbfPath()
+    const { records: prodRecords } = readDbf(productPath)
+    const upsertProduct = db.prepare(`
+      INSERT INTO products (prod_code, item_code, prod_desc, sup_code, unit_cost, sell_price,
+                            uom_base, uom_pack, pack_qty, taxable, vat_rate, min_stock, max_stock, last_synced_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(prod_code) DO UPDATE SET
+        item_code      = excluded.item_code,
+        prod_desc      = excluded.prod_desc,
+        sup_code       = excluded.sup_code,
+        unit_cost      = excluded.unit_cost,
+        sell_price     = excluded.sell_price,
+        uom_base       = excluded.uom_base,
+        uom_pack       = excluded.uom_pack,
+        pack_qty       = excluded.pack_qty,
+        taxable        = excluded.taxable,
+        vat_rate       = excluded.vat_rate,
+        min_stock      = excluded.min_stock,
+        max_stock      = excluded.max_stock,
+        last_synced_at = excluded.last_synced_at
+    `)
+
+    // Suppliers
+    const supplierPath = getSupplierDbfPath()
+    let supRecords = []
+    try { supRecords = readDbf(supplierPath).records } catch (e) { console.warn('supplier.dbf read failed:', e.message) }
+    const upsertSupplier = db.prepare(`
+      INSERT INTO pos_suppliers (sup_code, sup_desc, last_synced_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(sup_code) DO UPDATE SET
+        sup_desc       = excluded.sup_desc,
+        last_synced_at = excluded.last_synced_at
+    `)
+
+    const trx = db.transaction(() => {
+      let prodCount = 0, supCount = 0
+      for (const r of prodRecords) {
+        const code = (r.PROD_CODE || '').trim()
+        if (!code) continue
+        upsertProduct.run(
+          code,
+          (r.ITEM_CODE || '').trim() || null,
+          (r.PROD_DESC1 || '').trim() || null,
+          (r.SUP_CODE || '').trim() || null,
+          parseFloat(r.UNIT_COST) || 0,
+          parseFloat(r.SELL_PRICE) || 0,
+          (r.UOM_CODE || '').trim() || null,
+          (r.UOM_CODE1 || '').trim() || null,
+          parseFloat(r.UOM_QTY1) || 0,
+          r.TAXABLE ? 1 : 0,
+          parseFloat(r.VAT) || 0,
+          parseFloat(r.MIN_STOCK) || 0,
+          parseFloat(r.MAX_STOCK) || 0,
+          now,
+        )
+        prodCount++
+      }
+      for (const r of supRecords) {
+        const code = (r.SUP_CODE || '').trim()
+        if (!code) continue
+        upsertSupplier.run(code, (r.SUP_DESC || '').trim() || null, now)
+        supCount++
+      }
+      return { prodCount, supCount }
+    })
+
+    const counts = trx()
+
+    // Auto-seed Fiberworld profile (idempotent) if a Fiberworld supplier exists
+    try {
+      const fw = db.prepare("SELECT sup_code FROM pos_suppliers WHERE UPPER(sup_desc) LIKE '%FIBER%' LIMIT 1").get()
+      if (fw) {
+        db.prepare(`INSERT OR IGNORE INTO supplier_receipt_profiles
+          (sup_code, vat_mode, vat_rate, default_discount_pct, has_header_discount, default_unit_mode, item_lookup_priority)
+          VALUES (?, 'exclusive', 12, 13.6, 1, 'case', 'item_code,barcode,name')`).run(fw.sup_code)
+      }
+    } catch {}
+
+    res.json({ success: true, products: counts.prodCount, suppliers: counts.supCount, synced_at: now })
+  } catch (err) {
+    console.error('Sync error:', err.message)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── GET /api/products/sync-status ───────────────────────────────────────
+app.get('/api/products/sync-status', (req, res) => {
+  try {
+    const p = db.prepare('SELECT MAX(last_synced_at) as last_sync, COUNT(*) as count FROM products').get()
+    const s = db.prepare('SELECT COUNT(*) as count FROM pos_suppliers').get()
+    res.json({ last_sync: p?.last_sync || null, count: p?.count || 0, supplier_count: s?.count || 0 })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── GET /api/pos-suppliers — Local mirror of supplier.dbf ───────────────
+app.get('/api/pos-suppliers', (req, res) => {
+  try {
+    res.json(db.prepare('SELECT * FROM pos_suppliers ORDER BY sup_desc').all())
+  } catch (err) { res.status(500).json({ error: err.message }) }
+})
+
+// ── GET /api/receipts/lookup-product?q=...&sup_code=...&mode=... ────────
+// Lookup priority (when sup_code is given):
+//   1. supplier_product_codes for THIS supplier (= the receipt code mapping)
+//   2. profile-defined order (barcode / item_code / name)
+app.get('/api/receipts/lookup-product', (req, res) => {
+  const { q, sup_code, mode } = req.query
+  if (!q || !q.trim()) return res.status(400).json({ error: 'q required' })
+  const term = q.trim().toUpperCase()
+
+  try {
+    // Step 1: receipt-code lookup (supplier-specific) — only if sup_code given
+    if (sup_code) {
+      const spc = db.prepare(`
+        SELECT p.*, spc.case_qty as supplier_case_qty, spc.receipt_code as matched_receipt_code
+        FROM supplier_product_codes spc
+        JOIN products p ON p.prod_code = spc.barcode
+        WHERE spc.sup_code = ? AND UPPER(spc.receipt_code) = ?
+        LIMIT 1`).get(sup_code, term)
+      if (spc) return res.json([spc])
+    }
+
+    // Step 2: profile-defined fallbacks
+    const tryByItemCode = () => db.prepare(
+      `SELECT * FROM products WHERE UPPER(item_code) = ? LIMIT 10`).all(term)
+    const tryByBarcode = () => {
+      const variants = [term]
+      if (/^\d{13}$/.test(term)) variants.push(term.slice(0, 12))
+      const stripped = term.replace(/^0+/, '')
+      if (stripped && stripped !== term) variants.push(stripped)
+      const placeholders = variants.map(() => '?').join(',')
+      return db.prepare(`SELECT * FROM products WHERE UPPER(prod_code) IN (${placeholders}) LIMIT 10`).all(...variants)
+    }
+    const tryByName = () => db.prepare(
+      `SELECT * FROM products WHERE UPPER(prod_desc) LIKE ? ORDER BY prod_desc LIMIT 20`).all(`%${term}%`)
+
+    const order = (mode || 'barcode,item_code,name').split(',').map(s => s.trim())
+    const lookups = { barcode: tryByBarcode, item_code: tryByItemCode, name: tryByName }
+    let rows = []
+    for (const m of order) {
+      if (lookups[m]) rows = lookups[m]()
+      if (rows.length) break
+    }
+    if (!rows.length) return res.status(404).json({ error: `No product found: ${q}` })
+    res.json(rows)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── GET /api/supplier-profile/:supCode ──────────────────────────────────
+app.get('/api/supplier-profile/:supCode', (req, res) => {
+  try {
+    const row = db.prepare('SELECT * FROM supplier_receipt_profiles WHERE sup_code = ?').get(req.params.supCode)
+    if (row) return res.json(row)
+    res.json({
+      sup_code:             req.params.supCode,
+      vat_mode:             'exclusive',
+      vat_rate:             12,
+      default_discount_pct: 0,
+      has_header_discount:  0,
+      default_unit_mode:    'pcs',
+      item_lookup_priority: 'barcode,item_code,name',
+    })
+  } catch (err) { res.status(500).json({ error: err.message }) }
+})
+
+// ── PUT /api/supplier-profile/:supCode ──────────────────────────────────
+app.put('/api/supplier-profile/:supCode', (req, res) => {
+  try {
+    const { vat_mode, vat_rate, default_discount_pct, has_header_discount, default_unit_mode, item_lookup_priority } = req.body
+    const now = new Date().toLocaleString('en-PH', { timeZone: 'Asia/Manila' })
+    db.prepare(`INSERT INTO supplier_receipt_profiles
+      (sup_code, vat_mode, vat_rate, default_discount_pct, has_header_discount, default_unit_mode, item_lookup_priority, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(sup_code) DO UPDATE SET
+        vat_mode             = excluded.vat_mode,
+        vat_rate             = excluded.vat_rate,
+        default_discount_pct = excluded.default_discount_pct,
+        has_header_discount  = excluded.has_header_discount,
+        default_unit_mode    = excluded.default_unit_mode,
+        item_lookup_priority = excluded.item_lookup_priority,
+        updated_at           = excluded.updated_at`).run(
+      req.params.supCode,
+      vat_mode || 'exclusive',
+      parseFloat(vat_rate) || 12,
+      parseFloat(default_discount_pct) || 0,
+      has_header_discount ? 1 : 0,
+      default_unit_mode || 'pcs',
+      item_lookup_priority || 'barcode,item_code,name',
+      now,
+    )
+    res.json(db.prepare('SELECT * FROM supplier_receipt_profiles WHERE sup_code = ?').get(req.params.supCode))
+  } catch (err) { res.status(500).json({ error: err.message }) }
+})
+
+// ── Receipt math helper ─────────────────────────────────────────────────
+function computeReceiptTotals({ items, vat_mode, vat_rate, discount_pct }) {
+  const subtotal    = (items || []).reduce((s, i) => s + ((parseFloat(i.input_qty) || 0) * (parseFloat(i.unit_price) || 0)), 0)
+  const dpct        = parseFloat(discount_pct) || 0
+  const vrate       = parseFloat(vat_rate) || 0
+  const discountAmt = subtotal * (dpct / 100)
+  const net         = subtotal - discountAmt
+  let vatAmt = 0, computedTotal = net
+  if (vat_mode === 'exclusive') { vatAmt = net * (vrate / 100); computedTotal = net + vatAmt }
+  else if (vat_mode === 'inclusive') { vatAmt = net - (net / (1 + vrate / 100)); computedTotal = net }
+  return { subtotal: round2(subtotal), discountAmt: round2(discountAmt), net: round2(net), vatAmt: round2(vatAmt), computedTotal: round2(computedTotal) }
+}
+
+// ── POST /api/receipts — Create draft ───────────────────────────────────
+app.post('/api/receipts', (req, res) => {
+  try {
+    const { sup_code, sup_desc, receipt_no, receipt_date, vat_mode, vat_rate, discount_pct, items, typed_total } = req.body
+
+    const trx = db.transaction(() => {
+      const t = computeReceiptTotals({ items, vat_mode, vat_rate, discount_pct })
+      const variance = typed_total != null && typed_total !== '' ? round2(parseFloat(typed_total) - t.computedTotal) : 0
+
+      const result = db.prepare(`INSERT INTO receipts
+        (sup_code, sup_desc, receipt_no, receipt_date, vat_mode, vat_rate, discount_pct,
+         subtotal, discount_amt, net, vat_amt, computed_total, typed_total, variance, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')`).run(
+        sup_code || null, sup_desc || null, receipt_no || null, receipt_date || null,
+        vat_mode || 'exclusive', parseFloat(vat_rate) || 0, parseFloat(discount_pct) || 0,
+        t.subtotal, t.discountAmt, t.net, t.vatAmt, t.computedTotal,
+        typed_total != null && typed_total !== '' ? round2(typed_total) : null, variance,
+      )
+      const receiptId = Number(result.lastInsertRowid)
+
+      const dpct = parseFloat(discount_pct) || 0
+      const discountFactor = 1 - (dpct / 100)
+      const insertItem = db.prepare(`INSERT INTO receipt_items
+        (receipt_id, barcode, item_code, prod_desc, input_qty, input_unit, case_qty, qty_pcs, unit_price, unit_cost_net, line_total)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+
+      for (const item of (items || [])) {
+        const inputQty  = parseFloat(item.input_qty) || 0
+        const caseQty   = parseFloat(item.case_qty) || 1
+        const inputUnit = item.input_unit || 'pcs'
+        const qtyPcs    = inputUnit === 'case' ? inputQty * caseQty : inputQty
+        const unitPrice = parseFloat(item.unit_price) || 0
+        const perPcDivisor = inputUnit === 'case' ? (caseQty || 1) : 1
+        const unitCostNet  = (unitPrice * discountFactor) / perPcDivisor
+        const lineTotal    = round2(inputQty * unitPrice)
+
+        insertItem.run(receiptId, item.barcode, item.item_code || null, item.prod_desc || null,
+          inputQty, inputUnit, caseQty, qtyPcs, unitPrice, round2(unitCostNet), lineTotal)
+      }
+      return receiptId
+    })
+
+    const id = trx()
+    const receipt = db.prepare('SELECT * FROM receipts WHERE id = ?').get(id)
+    receipt.items = db.prepare('SELECT * FROM receipt_items WHERE receipt_id = ?').all(id)
+    res.json(receipt)
+  } catch (err) {
+    console.error('Create receipt error:', err.message)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── PUT /api/receipts/:id — Replace a draft (edit) ──────────────────────
+app.put('/api/receipts/:id', (req, res) => {
+  try {
+    const trx = db.transaction(() => {
+      const existing = db.prepare('SELECT status FROM receipts WHERE id = ?').get(req.params.id)
+      if (!existing) throw new Error('Receipt not found')
+      if (existing.status !== 'draft') throw new Error(`Only drafts can be edited (this is ${existing.status})`)
+
+      const { sup_code, sup_desc, receipt_no, receipt_date, vat_mode, vat_rate, discount_pct, items, typed_total } = req.body
+      const t = computeReceiptTotals({ items, vat_mode, vat_rate, discount_pct })
+      const variance = typed_total != null && typed_total !== '' ? round2(parseFloat(typed_total) - t.computedTotal) : 0
+
+      db.prepare(`UPDATE receipts SET
+        sup_code = ?, sup_desc = ?, receipt_no = ?, receipt_date = ?,
+        vat_mode = ?, vat_rate = ?, discount_pct = ?,
+        subtotal = ?, discount_amt = ?, net = ?, vat_amt = ?,
+        computed_total = ?, typed_total = ?, variance = ?
+        WHERE id = ?`).run(
+        sup_code || null, sup_desc || null, receipt_no || null, receipt_date || null,
+        vat_mode || 'exclusive', parseFloat(vat_rate) || 0, parseFloat(discount_pct) || 0,
+        t.subtotal, t.discountAmt, t.net, t.vatAmt, t.computedTotal,
+        typed_total != null && typed_total !== '' ? round2(typed_total) : null, variance,
+        req.params.id,
+      )
+
+      db.prepare('DELETE FROM receipt_items WHERE receipt_id = ?').run(req.params.id)
+      const dpct = parseFloat(discount_pct) || 0
+      const discountFactor = 1 - (dpct / 100)
+      const insertItem = db.prepare(`INSERT INTO receipt_items
+        (receipt_id, barcode, item_code, prod_desc, input_qty, input_unit, case_qty, qty_pcs, unit_price, unit_cost_net, line_total)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      for (const item of (items || [])) {
+        const inputQty  = parseFloat(item.input_qty) || 0
+        const caseQty   = parseFloat(item.case_qty) || 1
+        const inputUnit = item.input_unit || 'pcs'
+        const qtyPcs    = inputUnit === 'case' ? inputQty * caseQty : inputQty
+        const unitPrice = parseFloat(item.unit_price) || 0
+        const perPcDivisor = inputUnit === 'case' ? (caseQty || 1) : 1
+        const unitCostNet  = (unitPrice * discountFactor) / perPcDivisor
+        const lineTotal    = round2(inputQty * unitPrice)
+        insertItem.run(req.params.id, item.barcode, item.item_code || null, item.prod_desc || null,
+          inputQty, inputUnit, caseQty, qtyPcs, unitPrice, round2(unitCostNet), lineTotal)
+      }
+    })
+    trx()
+    const r = db.prepare('SELECT * FROM receipts WHERE id = ?').get(req.params.id)
+    r.items = db.prepare('SELECT * FROM receipt_items WHERE receipt_id = ?').all(req.params.id)
+    res.json(r)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── POST /api/receipts/:id/post — Lock draft, write movements, log cost drift ──
+app.post('/api/receipts/:id/post', (req, res) => {
+  try {
+    let mismatchCount = 0
+    const trx = db.transaction(() => {
+      const receipt = db.prepare('SELECT * FROM receipts WHERE id = ?').get(req.params.id)
+      if (!receipt) throw new Error('Receipt not found')
+      if (receipt.status !== 'draft') throw new Error(`Receipt is ${receipt.status}, cannot post`)
+
+      const items = db.prepare('SELECT * FROM receipt_items WHERE receipt_id = ?').all(req.params.id)
+      const now = new Date().toLocaleString('en-PH', { timeZone: 'Asia/Manila' })
+      const insertMovement = db.prepare(`INSERT INTO stock_movements
+        (barcode, qty, unit_cost, source, source_ref) VALUES (?, ?, ?, 'receipt', ?)`)
+      const updateOnHand = db.prepare(`UPDATE products SET local_on_hand = COALESCE(local_on_hand, 0) + ? WHERE prod_code = ?`)
+      const productLookup = db.prepare('SELECT unit_cost FROM products WHERE prod_code = ?')
+      const insertMismatch = db.prepare(`INSERT INTO cost_mismatches
+        (receipt_id, receipt_no, barcode, prod_desc, sup_code, sup_desc,
+         pos_unit_cost, receipt_unit_price, receipt_input_unit, receipt_case_qty, receipt_unit_cost_net, variance)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+
+      for (const item of items) {
+        insertMovement.run(item.barcode, item.qty_pcs, item.unit_cost_net, String(req.params.id))
+        updateOnHand.run(item.qty_pcs, item.barcode)
+
+        // Cost-drift detection: round our per-pc cost to POS precision (2 decimals),
+        // then compare. POS only stores 2 decimals, so sub-cent diffs are just receipt rounding noise.
+        const product = productLookup.get(item.barcode)
+        const posCost = round2(parseFloat(product?.unit_cost) || 0)
+        const ourCostRaw = parseFloat(item.unit_cost_net) || 0
+        const ourCost = round2(ourCostRaw)
+        const variance = round2(ourCost - posCost)
+        if (ourCostRaw > 0 && Math.abs(variance) >= 0.01) {
+          insertMismatch.run(
+            req.params.id, receipt.receipt_no, item.barcode, item.prod_desc,
+            receipt.sup_code, receipt.sup_desc,
+            posCost, parseFloat(item.unit_price) || 0, item.input_unit, item.case_qty,
+            ourCost, variance,
+          )
+          mismatchCount++
+        }
+      }
+      db.prepare('UPDATE receipts SET status = ?, posted_at = ? WHERE id = ?').run('posted', now, req.params.id)
+    })
+    trx()
+    res.json({ success: true, mismatches: mismatchCount })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── GET /api/cost-mismatches — List drift entries ───────────────────────
+app.get('/api/cost-mismatches', (req, res) => {
+  try {
+    const { status } = req.query
+    let sql = `SELECT * FROM cost_mismatches WHERE 1=1`
+    const params = []
+    if (status) { sql += ' AND status = ?'; params.push(status) }
+    sql += ' ORDER BY created_at DESC LIMIT 200'
+    const rows = db.prepare(sql).all(...params)
+    // Enrich with current POS unit_cost so user sees if it's already updated
+    for (const r of rows) {
+      const p = db.prepare('SELECT unit_cost FROM products WHERE prod_code = ?').get(r.barcode)
+      r.current_pos_unit_cost = p?.unit_cost ?? null
+      r.is_now_resolved = p && Math.abs((p.unit_cost || 0) - (r.receipt_unit_cost_net || 0)) < 0.05
+    }
+    res.json(rows)
+  } catch (err) { res.status(500).json({ error: err.message }) }
+})
+
+// ── POST /api/cost-mismatches/:id/resolve ───────────────────────────────
+app.post('/api/cost-mismatches/:id/resolve', (req, res) => {
+  try {
+    const now = new Date().toLocaleString('en-PH', { timeZone: 'Asia/Manila' })
+    db.prepare(`UPDATE cost_mismatches SET status = 'resolved', resolved_at = ? WHERE id = ?`).run(now, req.params.id)
+    res.json({ success: true })
+  } catch (err) { res.status(500).json({ error: err.message }) }
+})
+
+// ── POST /api/receipts/:id/void — Reverse a posted receipt ──────────────
+app.post('/api/receipts/:id/void', (req, res) => {
+  try {
+    const trx = db.transaction(() => {
+      const receipt = db.prepare('SELECT * FROM receipts WHERE id = ?').get(req.params.id)
+      if (!receipt) throw new Error('Receipt not found')
+      if (receipt.status === 'voided') throw new Error('Already voided')
+      const now = new Date().toLocaleString('en-PH', { timeZone: 'Asia/Manila' })
+
+      if (receipt.status === 'posted') {
+        const items = db.prepare('SELECT * FROM receipt_items WHERE receipt_id = ?').all(req.params.id)
+        const insertMovement = db.prepare(`INSERT INTO stock_movements
+          (barcode, qty, unit_cost, source, source_ref) VALUES (?, ?, ?, 'receipt', ?)`)
+        const updateOnHand = db.prepare(`UPDATE products SET local_on_hand = COALESCE(local_on_hand, 0) + ? WHERE prod_code = ?`)
+        for (const item of items) {
+          insertMovement.run(item.barcode, -item.qty_pcs, item.unit_cost_net, `void-${req.params.id}`)
+          updateOnHand.run(-item.qty_pcs, item.barcode)
+        }
+      }
+      db.prepare('UPDATE receipts SET status = ?, voided_at = ? WHERE id = ?').run('voided', now, req.params.id)
+    })
+    trx()
+    res.json({ success: true })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── DELETE /api/receipts/:id — Delete a draft (only) ────────────────────
+app.delete('/api/receipts/:id', (req, res) => {
+  try {
+    const r = db.prepare('SELECT * FROM receipts WHERE id = ?').get(req.params.id)
+    if (!r) return res.status(404).json({ error: 'Not found' })
+    if (r.status !== 'draft') return res.status(400).json({ error: `Cannot delete a ${r.status} receipt — void it instead` })
+    db.prepare('DELETE FROM receipts WHERE id = ?').run(req.params.id)
+    res.json({ success: true })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── GET /api/receipts — List ────────────────────────────────────────────
+app.get('/api/receipts', (req, res) => {
+  try {
+    const { status, sup_code, limit } = req.query
+    let sql = `SELECT * FROM receipts WHERE 1=1`
+    const params = []
+    if (status)   { sql += ' AND status = ?';   params.push(status) }
+    if (sup_code) { sql += ' AND sup_code = ?'; params.push(sup_code) }
+    sql += ' ORDER BY created_at DESC'
+    if (limit) sql += ` LIMIT ${parseInt(limit)}`
+    res.json(db.prepare(sql).all(...params))
+  } catch (err) { res.status(500).json({ error: err.message }) }
+})
+
+// ── GET /api/receipts/:id — Receipt with items ──────────────────────────
+app.get('/api/receipts/:id', (req, res) => {
+  try {
+    const r = db.prepare(`SELECT * FROM receipts WHERE id = ?`).get(req.params.id)
+    if (!r) return res.status(404).json({ error: 'Not found' })
+    r.items = db.prepare('SELECT * FROM receipt_items WHERE receipt_id = ?').all(req.params.id)
+    res.json(r)
+  } catch (err) { res.status(500).json({ error: err.message }) }
+})
+
+// ════════════════════════════════════════════════════════════════════════
+// ── BO.MDB IMPORTER (one-time bootstrap) ────────────────────────────────
+// ════════════════════════════════════════════════════════════════════════
+
+function getBoMdbPath() {
+  try {
+    const row = db.prepare("SELECT value FROM settings WHERE key = 'bo_mdb_path'").get()
+    if (row) return row.value
+  } catch {}
+  return DEFAULT_BO_MDB
+}
+
+function readBoReceivedDb() {
+  const MDBReader = require('mdb-reader').default
+  const fs = require('fs')
+  const buf = fs.readFileSync(getBoMdbPath())
+  const reader = new MDBReader(buf)
+  return reader.getTable('ReceivedDB').getData()
+}
+
+// ── GET /api/bo-mdb/companies — Unique Company strings + their alias ────
+app.get('/api/bo-mdb/companies', (req, res) => {
+  try {
+    const rows = readBoReceivedDb()
+    const seen = new Map() // bo_company → count
+    for (const r of rows) {
+      const c = (r.Company || '').trim()
+      if (!c) continue
+      seen.set(c, (seen.get(c) || 0) + 1)
+    }
+    const aliases = {}
+    for (const a of db.prepare('SELECT * FROM bo_company_alias').all()) {
+      aliases[a.bo_company] = a.sup_code
+    }
+    const list = [...seen.entries()].map(([bo_company, count]) => ({
+      bo_company, count, sup_code: aliases[bo_company] || null,
+    })).sort((a, b) => b.count - a.count)
+    res.json(list)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── PUT /api/bo-mdb/alias — Save bo_company → sup_code mapping ──────────
+app.put('/api/bo-mdb/alias', (req, res) => {
+  try {
+    const { bo_company, sup_code } = req.body
+    if (!bo_company) return res.status(400).json({ error: 'bo_company required' })
+    db.prepare(`INSERT INTO bo_company_alias (bo_company, sup_code) VALUES (?, ?)
+                ON CONFLICT(bo_company) DO UPDATE SET sup_code = excluded.sup_code`).run(bo_company, sup_code || null)
+    res.json({ success: true })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── POST /api/bo-mdb/import — Run the import ────────────────────────────
+app.post('/api/bo-mdb/import', (req, res) => {
+  try {
+    const rows = readBoReceivedDb()
+    const aliases = {}
+    for (const a of db.prepare('SELECT * FROM bo_company_alias WHERE sup_code IS NOT NULL').all()) {
+      aliases[a.bo_company] = a.sup_code
+    }
+
+    // Group by (Company, ReceiptCode), keep latest by petsa for case_qty + barcode
+    const grouped = new Map()
+    for (const r of rows) {
+      const company = (r.Company || '').trim()
+      const code    = (r.ReceiptCode || '').trim()
+      const barcode = (r.barcode || '').trim()
+      if (!company || !code || !barcode) continue
+      const key = `${company}::${code}`
+      const existing = grouped.get(key)
+      const t = r.petsa ? new Date(r.petsa).getTime() : 0
+      if (!existing || t > existing._t) {
+        grouped.set(key, { company, code, barcode, qtycase: r.qtycase, _t: t })
+      }
+    }
+
+    // Per-barcode most-common qtycase (for backfill)
+    const byBarcode = new Map()
+    for (const r of rows) {
+      const barcode = (r.barcode || '').trim()
+      const q = parseFloat(r.qtycase) || 0
+      if (!barcode || q <= 0) continue
+      if (!byBarcode.has(barcode)) byBarcode.set(barcode, {})
+      byBarcode.get(barcode)[q] = (byBarcode.get(barcode)[q] || 0) + 1
+    }
+
+    let imported = 0, skipped_no_alias = 0, skipped_no_product = 0, backfilled = 0
+    const unmappedCompanies = new Set()
+
+    const upsertSpc = db.prepare(`INSERT INTO supplier_product_codes
+      (sup_code, receipt_code, barcode, case_qty, source, updated_at)
+      VALUES (?, ?, ?, ?, 'bo.mdb', datetime('now','localtime'))
+      ON CONFLICT(sup_code, receipt_code) DO UPDATE SET
+        barcode    = excluded.barcode,
+        case_qty   = excluded.case_qty,
+        source     = excluded.source,
+        updated_at = excluded.updated_at`)
+
+    const productExists = db.prepare('SELECT 1 FROM products WHERE prod_code = ?')
+    const updateBackfill = db.prepare(`UPDATE products SET case_qty_override = ?
+      WHERE prod_code = ? AND (pack_qty IS NULL OR pack_qty = 0) AND case_qty_override IS NULL`)
+
+    const trx = db.transaction(() => {
+      for (const g of grouped.values()) {
+        const supCode = aliases[g.company]
+        if (!supCode) {
+          skipped_no_alias++
+          unmappedCompanies.add(g.company)
+          continue
+        }
+        if (!productExists.get(g.barcode)) {
+          skipped_no_product++
+          continue
+        }
+        upsertSpc.run(supCode, g.code, g.barcode, parseFloat(g.qtycase) || null)
+        imported++
+      }
+      // Backfill case_qty_override
+      for (const [barcode, counts] of byBarcode) {
+        if (!productExists.get(barcode)) continue
+        const sorted = Object.entries(counts).sort(([,a],[,b]) => b - a)
+        const mostCommon = parseFloat(sorted[0][0])
+        if (mostCommon > 0) {
+          const r = updateBackfill.run(mostCommon, barcode)
+          if (r.changes > 0) backfilled++
+        }
+      }
+    })
+    trx()
+
+    res.json({
+      success: true,
+      imported, skipped_no_alias, skipped_no_product, backfilled,
+      unmapped_companies: [...unmappedCompanies],
+    })
+  } catch (err) {
+    console.error('bo.mdb import error:', err.message)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── GET /api/bo-mdb/status — Quick status for the importer UI ───────────
+app.get('/api/bo-mdb/status', (req, res) => {
+  try {
+    const fs = require('fs')
+    const path = getBoMdbPath()
+    const exists = fs.existsSync(path)
+    const counts = db.prepare(`SELECT
+      (SELECT COUNT(*) FROM supplier_product_codes) as total_mappings,
+      (SELECT COUNT(*) FROM supplier_product_codes WHERE source='bo.mdb') as from_bo,
+      (SELECT COUNT(*) FROM supplier_product_codes WHERE source='manual') as manual,
+      (SELECT COUNT(*) FROM bo_company_alias WHERE sup_code IS NOT NULL) as aliases_set
+    `).get()
+    res.json({ path, exists, ...counts })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── POST /api/bo-mdb/auto-map — Fuzzy-match unmapped bo.mdb → POS suppliers ─
+app.post('/api/bo-mdb/auto-map', (req, res) => {
+  try {
+    const supplierPath = getSupplierDbfPath()
+    let supRecords = []
+    try { supRecords = readDbf(supplierPath).records } catch {}
+    const sups = supRecords.map(r => ({
+      sup_code: (r.SUP_CODE || '').trim(),
+      sup_desc: (r.SUP_DESC || '').trim(),
+    })).filter(s => s.sup_code && s.sup_desc)
+
+    const norm = s => (s || '').toUpperCase().replace(/[.,()&\/\\\-]/g, ' ').replace(/\s+/g, ' ').trim()
+    const stripParen = s => (s || '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim()
+
+    const score = (boName, supName) => {
+      const a = norm(boName), b = norm(supName)
+      if (!a || !b) return 0
+      if (a === b) return 100
+      const aStripped = norm(stripParen(boName))
+      if (aStripped === b) return 95
+      if (a.includes(b) && b.length >= 8) return 85
+      if (b.includes(a) && a.length >= 8) return 85
+      if (aStripped.includes(b) && b.length >= 8) return 80
+      if (b.includes(aStripped) && aStripped.length >= 8) return 80
+      const aFirst = a.split(' ')[0], bFirst = b.split(' ')[0]
+      if (aFirst.length >= 6 && aFirst === bFirst) return 50
+      return 0
+    }
+
+    const rows = readBoReceivedDb()
+    const seen = new Set()
+    for (const r of rows) {
+      const c = (r.Company || '').trim()
+      if (c) seen.add(c)
+    }
+    const aliased = new Set(db.prepare('SELECT bo_company FROM bo_company_alias WHERE sup_code IS NOT NULL').all().map(r => r.bo_company))
+    const unmapped = [...seen].filter(c => !aliased.has(c))
+
+    const upsert = db.prepare(`INSERT INTO bo_company_alias (bo_company, sup_code) VALUES (?, ?)
+      ON CONFLICT(bo_company) DO UPDATE SET sup_code = excluded.sup_code`)
+
+    const proposals = []
+    let mapped = 0
+    for (const bo of unmapped) {
+      const scored = sups.map(s => ({ ...s, sc: score(bo, s.sup_desc) })).filter(s => s.sc > 0)
+      scored.sort((a, b) => b.sc - a.sc)
+      const top = scored[0], second = scored[1]
+      if (top && top.sc >= 80 && (!second || second.sc < top.sc)) {
+        upsert.run(bo, top.sup_code)
+        mapped++
+        proposals.push({ bo, action: 'mapped', sup_code: top.sup_code, sup_desc: top.sup_desc, score: top.sc })
+      } else {
+        proposals.push({ bo, action: 'skipped', candidates: scored.slice(0, 3).map(s => ({ sup_code: s.sup_code, sup_desc: s.sup_desc, score: s.sc })) })
+      }
+    }
+    res.json({ mapped, total_unmapped: unmapped.length, skipped: unmapped.length - mapped, proposals })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── POST /api/supplier-product-codes — Manual link from Receiver UI ─────
+app.post('/api/supplier-product-codes', (req, res) => {
+  try {
+    const { sup_code, receipt_code, barcode, case_qty } = req.body
+    if (!sup_code || !receipt_code || !barcode) return res.status(400).json({ error: 'sup_code, receipt_code, barcode required' })
+    db.prepare(`INSERT INTO supplier_product_codes
+      (sup_code, receipt_code, barcode, case_qty, source, updated_at)
+      VALUES (?, ?, ?, ?, 'manual', datetime('now','localtime'))
+      ON CONFLICT(sup_code, receipt_code) DO UPDATE SET
+        barcode    = excluded.barcode,
+        case_qty   = excluded.case_qty,
+        source     = excluded.source,
+        updated_at = excluded.updated_at`).run(sup_code, receipt_code.trim(), barcode, parseFloat(case_qty) || null)
+    res.json({ success: true })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── GET /api/inventory/:barcode — Product + recent movements ────────────
+app.get('/api/inventory/:barcode', (req, res) => {
+  try {
+    const product = db.prepare('SELECT * FROM products WHERE prod_code = ?').get(req.params.barcode)
+    if (!product) return res.status(404).json({ error: 'Product not found in local mirror' })
+    const movements = db.prepare('SELECT * FROM stock_movements WHERE barcode = ? ORDER BY created_at DESC LIMIT 50').all(req.params.barcode)
+    res.json({ product, movements })
+  } catch (err) { res.status(500).json({ error: err.message }) }
+})
+
+// ── PUT /api/products/:barcode/case-qty-override ────────────────────────
+app.put('/api/products/:barcode/case-qty-override', (req, res) => {
+  try {
+    const { case_qty } = req.body
+    db.prepare('UPDATE products SET case_qty_override = ? WHERE prod_code = ?').run(parseFloat(case_qty) || null, req.params.barcode)
+    res.json({ success: true })
+  } catch (err) { res.status(500).json({ error: err.message }) }
 })
 
 // ── Serve built client (single port) ────────────────────────────────────

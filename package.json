@@ -1,6 +1,6 @@
 {
   "name": "bo-scanner",
-  "version": "2.4.0",
+  "version": "2.10.12",
   "description": "BO Scanner / Pullout / Order Slip for CMH Trading — standalone app with own database",
   "scripts": {
     "dev": "concurrently \"npm run server\" \"npm run client\"",
